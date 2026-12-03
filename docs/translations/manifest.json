@@ -19,8 +19,8 @@
   },
   "docs/translations/en/search-r1.run.md": {
     "source": "experiments/search-r1/start.md",
-    "sourceSha256": "c1152b8a5b0fac9752bb500234ab97b77a47413661275f52ced2c45d53f2f7bd",
-    "translatedAt": "2026-12-01",
+    "sourceSha256": "5892faf8f3ceca2e569e359494993b3f7ff514865d6dbea4bfeefc6208a29b3c",
+    "translatedAt": "2026-12-03",
     "engine": "Manual English translation; original code and equations preserved"
   },
   "docs/translations/en/opsd.run.md": {

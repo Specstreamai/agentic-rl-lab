@@ -273,14 +273,15 @@ def parse_args() -> argparse.Namespace:
         default="deepseek",
         help=(
             "搜索后端：deepseek 官方 Search API，wikipedia 免费免密钥，"
-            "keenable 全网搜索（可选 KEENABLE_API_KEY）"
+            "keenable 全网搜索（可选 KEENABLE_API_KEY），"
+            "specstream 全网搜索（需要 SPECSTREAM_API_KEY）"
         ),
     )
     parser.add_argument(
         "--search-concurrency",
         type=int,
         default=None,
-        help="不同轨迹之间的搜索并发；默认 deepseek=16、wikipedia=3、keenable=8",
+        help="不同轨迹之间的搜索并发；默认 deepseek=16、wikipedia=3、keenable=8、specstream=8",
     )
     parser.add_argument(
         "--search-count",
@@ -288,13 +289,13 @@ def parse_args() -> argparse.Namespace:
         choices=range(1, 51),
         default=3,
         metavar="1-50",
-        help="deepseek / keenable 返回的网页条数；wikipedia 后端固定返回 Top 3",
+        help="deepseek / keenable / specstream 返回的网页条数；wikipedia 后端固定返回 Top 3",
     )
     parser.add_argument(
         "--search-timeout",
         type=float,
         default=None,
-        help="单次搜索的超时秒数；默认 deepseek=60、wikipedia=15、keenable=30",
+        help="单次搜索的超时秒数；默认 deepseek=60、wikipedia=15、keenable=30、specstream=30",
     )
     parser.add_argument(
         "--max-assistant-turns",

@@ -30,6 +30,12 @@ The optional Keenable backend (`--search-backend keenable`) searches the whole w
 - For a full training run, set `KEENABLE_API_KEY` in `experiments/search-r1/.env`.
 - The client caps the start rate of all concurrent requests at about 9/second; 429 responses are retried with backoff according to `Retry-After`, and a `Retry-After` above 30 seconds returns the error to the model directly instead of stalling the rollout.
 
+The optional SpecStream backend (`--search-backend specstream`) also searches the whole web and returns the titles, `snippet` excerpts (joined `highlights` when there is no snippet, truncated to 1,200 characters), source sites and URLs of the top N pages. Only the search query, the result count, `speed=fast` and an `Authorization: Bearer` header are sent. See the [SpecStream docs](https://specstream.ai/docs) for details.
+
+- `SPECSTREAM_API_KEY` must be set in `experiments/search-r1/.env`. Without it, creating the client raises an error and no request is sent.
+- Calls are billed per request; `speed=fast` costs $1 per 1,000 calls. Training needs up to about 256 searches per step (about $0.26), so 20 steps cost at most about $5.1; the fixed 70-question evaluation needs at most about 280 searches (about $0.28).
+- 429 responses are retried according to `Retry-After`, and a `Retry-After` above 30 seconds returns the error to the model directly. HTTP errors include the `error.message` from the response, which helps diagnose key or credit problems.
+
 ## 2. Start training
 
 DeepSeek Search backend:
@@ -90,4 +96,4 @@ uv run python experiments/search-r1/eval.py \
     --output experiments/search-r1/eval_result/eval_results_rl_step_20_deepseek_api.jsonl
 ```
 
-For Wikipedia, use `--search-backend wikipedia --search-concurrency 3 --search-timeout 15` in both commands; for Keenable, use `--search-backend keenable --search-concurrency 8 --search-timeout 30`, and the summary records the endpoint actually used (keyless or keyed) and `search_count`. Base and checkpoint must use identical backends, excerpt fields and search settings. Historical Evidence results and new official Search API results come from different environments and must not be combined as a single comparison.
+For Wikipedia, use `--search-backend wikipedia --search-concurrency 3 --search-timeout 15` in both commands; for Keenable, use `--search-backend keenable --search-concurrency 8 --search-timeout 30`, and the summary records the endpoint actually used (keyless or keyed) and `search_count`; for SpecStream, use `--search-backend specstream --search-concurrency 8 --search-timeout 30`. Base and checkpoint must use identical backends, excerpt fields and search settings. Historical Evidence results and new official Search API results come from different environments and must not be combined as a single comparison.

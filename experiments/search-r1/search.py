@@ -1,4 +1,4 @@
-"""提供 DeepSeek 官方 Search API、Wikipedia 和 Keenable 三个搜索后端。"""
+"""提供 DeepSeek 官方 Search API、Wikipedia、Keenable 和 SpecStream 四个搜索后端。"""
 
 import gzip
 import json
@@ -17,7 +17,7 @@ import httpx
 from dotenv import load_dotenv
 
 
-SEARCH_BACKENDS = ("deepseek", "wikipedia", "keenable")
+SEARCH_BACKENDS = ("deepseek", "wikipedia", "keenable", "specstream")
 DEEPSEEK_SEARCH_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
 KEENABLE_SEARCH_ENDPOINT = "https://api.keenable.ai/v1/search"
 KEENABLE_PUBLIC_SEARCH_ENDPOINT = "https://api.keenable.ai/v1/search/public"
@@ -25,13 +25,27 @@ KEENABLE_APP_TITLE = "agentic-rl-lab"
 KEENABLE_MAX_CONTENT_CHARS = 1200
 # 免密钥接口每个 IP 限 10 次/秒、1000 次/小时；Retry-After 超过该值说明小时额度已用完。
 KEENABLE_MAX_RETRY_AFTER = 30.0
+SPECSTREAM_SEARCH_ENDPOINT = "https://api.specstream.ai/v1/web-search"
+SPECSTREAM_MAX_CONTENT_CHARS = 1200
+# Retry-After 超过该值时直接把错误返回给模型，不卡住 rollout。
+SPECSTREAM_MAX_RETRY_AFTER = 30.0
 WIKIPEDIA_SEARCH_ENDPOINT = "https://en.wikipedia.org/w/api.php"
 WIKIPEDIA_USER_AGENT = (
     "agentic-rl-lab/0.1 "
     "(https://github.com/datawhalechina/agentic-rl-lab)"
 )
-DEFAULT_SEARCH_CONCURRENCY = {"deepseek": 16, "wikipedia": 3, "keenable": 8}
-DEFAULT_SEARCH_TIMEOUT = {"deepseek": 60.0, "wikipedia": 15.0, "keenable": 30.0}
+DEFAULT_SEARCH_CONCURRENCY = {
+    "deepseek": 16,
+    "wikipedia": 3,
+    "keenable": 8,
+    "specstream": 8,
+}
+DEFAULT_SEARCH_TIMEOUT = {
+    "deepseek": 60.0,
+    "wikipedia": 15.0,
+    "keenable": 30.0,
+    "specstream": 30.0,
+}
 
 
 @dataclass(frozen=True)
@@ -83,7 +97,7 @@ class SearchStats:
                 "search/latency": self.latency_total / denominator,
                 "search/results": self.result_count / denominator,
             }
-            if self.backend == "deepseek":
+            if self.backend in ("deepseek", "specstream"):
                 metrics.update(
                     {
                         "search/api_requests": self.api_requests / denominator,
@@ -552,7 +566,180 @@ class KeenableSearchClient:
         return SearchResult(False, [], latency, status=status, error=message)
 
 
-SearchClient = DeepSeekSearchClient | WikipediaSearchClient | KeenableSearchClient
+@dataclass
+class SpecStreamSearchClient:
+    """调用 SpecStream Web Search API，把网页摘要和来源转成工具证据；需要 SPECSTREAM_API_KEY。"""
+
+    api_key: str | None = field(default=None, repr=False)
+    count: int = 3
+    speed: str = "fast"
+    timeout: float = DEFAULT_SEARCH_TIMEOUT["specstream"]
+    max_retries: int = 2
+    retry_delay: float = 1.0
+    stats: SearchStats = field(
+        default_factory=lambda: SearchStats(backend="specstream")
+    )
+
+    def __post_init__(self) -> None:
+        key = self.api_key or os.getenv("SPECSTREAM_API_KEY")
+        if not key or not key.strip():
+            raise ValueError(
+                "请在 experiments/search-r1/.env 或环境变量中设置 SPECSTREAM_API_KEY"
+            )
+        self.api_key = key.strip()
+        if not 1 <= self.count <= 50:
+            raise ValueError("search_count 必须在 1 到 50 之间")
+        if self.speed not in ("fast", "default"):
+            raise ValueError("speed 只能是 fast 或 default")
+
+    @classmethod
+    def from_env(
+        cls, env_path: str | Path | None = None, **kwargs: Any
+    ) -> "SpecStreamSearchClient":
+        """读取项目 .env；已有的进程环境变量优先。"""
+        if env_path:
+            load_dotenv(env_path)
+        return cls(**kwargs)
+
+    def search(self, query: str) -> SearchResult:
+        """搜索 Top N 网页；超时、408、429 和 5xx 有限重试，过长的 Retry-After 直接返回错误。"""
+        started = time.perf_counter()
+        with self.stats._lock:
+            self.stats.requests += 1
+
+        query = query.strip()
+        if not query or len(query) > 2000:
+            return self._error_result(
+                started, "query must contain 1 to 2000 characters", 400
+            )
+
+        saw_timeout = False
+        saw_rate_limit = False
+        attempt = 0
+        while True:
+            try:
+                with self.stats._lock:
+                    self.stats.api_requests += 1
+                response = httpx.post(
+                    SPECSTREAM_SEARCH_ENDPOINT,
+                    headers={"Authorization": f"Bearer {self.api_key}"},
+                    json={"q": query, "num": self.count, "speed": self.speed},
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                data = payload.get("data") if isinstance(payload, dict) else None
+                if not isinstance(data, dict) or not isinstance(
+                    data.get("sources"), list
+                ):
+                    raise ValueError("invalid sources")
+                items: list[SearchItem] = []
+                for item in data["sources"][: self.count]:
+                    if not isinstance(item, dict):
+                        raise ValueError("invalid source item")
+                    url = str(item.get("url") or "").strip()
+                    if not url:
+                        continue
+                    # 优先使用 snippet；没有时用 highlights 拼接成一段证据。
+                    content = str(item.get("snippet") or "").strip()
+                    if not content and isinstance(item.get("highlights"), list):
+                        content = " ".join(
+                            str(text).strip()
+                            for text in item["highlights"]
+                            if str(text).strip()
+                        )
+                    if content:
+                        items.append(
+                            SearchItem(
+                                title=str(item.get("title") or "Untitled").strip(),
+                                content=content[:SPECSTREAM_MAX_CONTENT_CHARS],
+                                source=str(item.get("site") or "").strip()
+                                or urllib.parse.urlsplit(url).hostname,
+                                url=url,
+                            )
+                        )
+                latency = time.perf_counter() - started
+                with self.stats._lock:
+                    self.stats.successes += 1
+                    self.stats.latency_total += latency
+                    # 按成功调用次数计费，与返回条数无关。
+                    self.stats.billable_requests += 1
+                    self.stats.result_count += len(items)
+                return SearchResult(ok=True, items=items, latency=latency, status=200)
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                with self.stats._lock:
+                    if status == 408 and not saw_timeout:
+                        self.stats.timeouts += 1
+                        saw_timeout = True
+                    if status == 429 and not saw_rate_limit:
+                        self.stats.rate_limits += 1
+                        saw_rate_limit = True
+                retryable = status in (408, 429) or status >= 500
+                if retryable and attempt < self.max_retries:
+                    delay = self.retry_delay * (2**attempt)
+                    retry_after = error.response.headers.get("Retry-After", "")
+                    if status == 429 and retry_after.strip().isdigit():
+                        delay = float(retry_after.strip())
+                    if delay <= SPECSTREAM_MAX_RETRY_AFTER:
+                        time.sleep(delay)
+                        attempt += 1
+                        continue
+                return self._error_result(
+                    started, self._error_message(error.response), status
+                )
+            except httpx.TimeoutException:
+                with self.stats._lock:
+                    if not saw_timeout:
+                        self.stats.timeouts += 1
+                        saw_timeout = True
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_delay * (2**attempt))
+                    attempt += 1
+                    continue
+                return self._error_result(started, "request timeout")
+            except httpx.HTTPError as error:
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_delay * (2**attempt))
+                    attempt += 1
+                    continue
+                return self._error_result(started, type(error).__name__)
+            except (ValueError, TypeError):
+                return self._error_result(started, "invalid search response", 200)
+
+    @staticmethod
+    def _error_message(response: httpx.Response) -> str:
+        """优先使用响应里的 error.message，否则只返回 HTTP 状态码。"""
+        message = ""
+        try:
+            body = response.json()
+            if isinstance(body, dict) and isinstance(body.get("error"), dict):
+                message = str(body["error"].get("message") or "").strip()
+        except ValueError:
+            pass
+        status = f"HTTP {response.status_code}"
+        return f"{status}: {message}" if message else status
+
+    def _error_result(
+        self,
+        started: float,
+        message: str,
+        status: int | None = None,
+    ) -> SearchResult:
+        """把请求异常转换为不会泄露密钥的工具结果。"""
+        latency = time.perf_counter() - started
+        with self.stats._lock:
+            self.stats.errors += 1
+            self.stats.latency_total += latency
+        return SearchResult(False, [], latency, status=status, error=message)
+
+
+SearchClient = (
+    DeepSeekSearchClient
+    | WikipediaSearchClient
+    | KeenableSearchClient
+    | SpecStreamSearchClient
+)
 
 
 def resolve_search_concurrency(backend: str, value: int | None) -> int:
@@ -594,6 +781,12 @@ def create_search_client(
         return WikipediaSearchClient(timeout=resolved_timeout)
     if backend == "keenable":
         return KeenableSearchClient.from_env(
+            env_path,
+            count=count,
+            timeout=resolved_timeout,
+        )
+    if backend == "specstream":
+        return SpecStreamSearchClient.from_env(
             env_path,
             count=count,
             timeout=resolved_timeout,
